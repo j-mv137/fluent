@@ -1,3 +1,4 @@
+#include "fmsh.h"
 #include "fmth.h"
 #include "fsolver.h"
 
@@ -98,6 +99,9 @@ typedef struct simple_fields_t
 
     double *phi_hr_f;
     double *phi_f;
+
+    double *D_f;
+    double *D_c;
 } simple_fields_t;
 
 static void fields_free(simple_fields_t *f)
@@ -117,6 +121,9 @@ static void fields_free(simple_fields_t *f)
 
     free(f->phi_hr_f);
     free(f->phi_f);
+
+    free(f->D_f);
+    free(f->D_c);
 
     *f = (simple_fields_t){0};
 }
@@ -139,6 +146,9 @@ static void fields_allocate(simple_fields_t *f, size_t ncells, size_t nfaces)
 
     f->phi_hr_f = fcalloc(nfaces, sizeof(double));
     f->phi_f = fcalloc(nfaces, sizeof(double));
+
+    f->D_f = fcalloc(nfaces, sizeof(double));
+    f->D_c = fcalloc(ncells, sizeof(double));
 }
 
 static void matrices_free(double *M, double **B)
@@ -150,10 +160,9 @@ static void matrices_free(double *M, double **B)
     free(B);
 }
 
-
 static void fields_initialize(simple_fields_t *fields, initial_conditions_t *ic, size_t ncells)
 {
-    for (int c = 0; c < ncells; c++)
+    for (size_t c = 0; c < ncells; c++)
     {
         fields->u[c] = ic->u[c].x;
         fields->v[c] = ic->u[c].y;
@@ -248,9 +257,12 @@ static vec3 boundary_condition_vel(simple_fields_t *f, const simple_scene_t *s, 
             return (vec3){.x = f->u[owner_idx], .y = f->v[owner_idx], .z = f->w[owner_idx]};
         }
     }
+
+    return (vec3){.x = 0.0, .y = 0.0, .z = 0.0};
 }
 
-static double boundary_condition_pressure(simple_fields_t *f, const simple_scene_t *s, size_t owner_idx, size_t face_idx)
+static double boundary_condition_pressure(simple_fields_t *f, const simple_scene_t *s, size_t owner_idx,
+                                          size_t face_idx)
 {
     for (size_t b = 0; b < s->nbounds; b++)
     {
@@ -270,8 +282,33 @@ static double boundary_condition_pressure(simple_fields_t *f, const simple_scene
             return f->p[owner_idx];
         }
     }
+
+    return 0.0;
 }
 
+static double boundary_condition_p_prime(simple_fields_t *f, const simple_scene_t *s, size_t owner_idx, size_t face_idx)
+{
+    for (size_t b = 0; b < s->nbounds; b++)
+    {
+        boundary_condition_t bc = s->bc[b];
+        if (face_idx < bc.start_face || face_idx >= bc.end_face)
+            continue;
+
+        switch (bc.type)
+        {
+        case PRESSURE:
+        case PRESSURE_GRAD_VEL:
+        case SCALAR_BOTH:
+        case ALL:
+            return 0.0;
+            break;
+        default:
+            return f->p_prime[owner_idx];
+        }
+    }
+
+    return 0.0;
+}
 
 static void vel_interpol(size_t idx, simple_fields_t *f, size_t face_idx, const simple_scene_t *scene, const mesh_t *m)
 {
@@ -387,8 +424,6 @@ static void build_momentum_matrix(double *mu, double **bu, simple_fields_t *f, c
     for (size_t c = 0; c < m->ncells; c++)
     {
         double a_c = 0.0;
-        double b_c = 0.0;
-
         for (size_t lf = 0; lf < m->nfaces_in_cell[c]; lf++)
         {
             size_t f_idx = m->faces_idx_in_cell[c][lf];
@@ -419,47 +454,142 @@ static void build_momentum_matrix(double *mu, double **bu, simple_fields_t *f, c
         bu[2][c] += (1 - f->alpha_u) * a_c * f->w[c] / f->alpha_u - f->grad_p[c].z * m->volumes[c];
 
         mu[IDX(c, c, m->ncells)] = a_c / f->alpha_u;
+        f->D_c[c] = f->alpha_u * m->volumes[c] / a_c;
     }
 }
 
-static void build_pressure_corr_matrix(double *M, double *B, simple_fields_t *f, const simple_scene_t *s, const mesh_t *m)
+static void build_pressure_corr_matrix(double *mp, double *bp, simple_fields_t *f, const simple_scene_t *s,
+                                       const mesh_t *m)
 {
+    for (size_t c = 0; c < m->ncells; c++)
+    {
+        bp[c] = 0.0;
+        double a_c = 0.0;
+        for (size_t lf = 0; lf < m->nfaces_in_cell[c]; lf++)
+        {
+            size_t f_idx = m->faces_idx_in_cell[c][lf];
+            double a_f = -s->rho * vec3_mag(m->E_f[f_idx]) * f->D_f[f_idx] / m->d_cf[f_idx];
+            a_c -= a_f;
+            bp[c] -= f->m_dot[f_idx];
 
+            if (f_idx < m->n_neighbours)
+                mp[IDX(c, m->neighbour[c], m->ncells)];
+        }
+
+        mp[IDX(c, c, m->ncells)] = a_c;
+    }
 }
 
 static void rhie_chow_interpol(double *M, simple_fields_t *f, const simple_scene_t *scene, const mesh_t *m)
 {
-    for(size_t c=0; c < m->ncells; c++)
+    for (size_t c = 0; c < m->ncells; c++)
     {
-        for(size_t lf=0; lf < m->nfaces_in_cell[c]; lf++)
+        for (size_t lf = 0; lf < m->nfaces_in_cell[c]; lf++)
         {
             size_t f_idx = m->faces_idx_in_cell[c][lf];
             vec3 v_f, v_bar_f, grad_p_f, grad_p_bar_f;
             double D_bar;
-            if(f_idx < m->n_neighbours)
+            if (f_idx < m->n_neighbours)
             {
                 size_t n_idx = m->neighbour[f_idx];
 
                 vec3 uc = {.x = f->u[c], .y = f->v[c], .z = f->w[c]};
                 vec3 uf = {.x = f->u[n_idx], .y = f->v[n_idx], .z = f->w[n_idx]};
                 v_bar_f = vec3_dmul(0.5, vec3_sum(uc, uf));
-                grad_p_bar_f  = vec3_dmul(0.5, vec3_sum(f->grad_p[c], f->grad_p[n_idx]));
+                grad_p_bar_f = vec3_dmul(0.5, vec3_sum(f->grad_p[c], f->grad_p[n_idx]));
 
                 vec3 E_f = m->E_f[f_idx];
                 vec3 e_f = vec3_dmul(1 / vec3_mag(E_f), E_f);
                 double grad_corr = (f->p[c] + f->p[n_idx]) / 2 - vec3_dot(grad_p_bar_f, e_f);
                 grad_p_f = vec3_sum(grad_p_bar_f, vec3_dmul(grad_corr, e_f));
 
-                D_bar = (m->volumes[c] / M[IDX(c, c, m->ncells)] + m->volumes[n_idx] / M[IDX(n_idx, n_idx, m->ncells)]) / 2;
+                D_bar =
+                    (m->volumes[c] / M[IDX(c, c, m->ncells)] + m->volumes[n_idx] / M[IDX(n_idx, n_idx, m->ncells)]) / 2;
+                // Make sure to fill the D_f array to be use in the next step
+                f->D_f[f_idx] = D_bar;
+
                 v_f = vec3_sum(v_bar_f, vec3_dmul(D_bar, vec3_sub(grad_p_bar_f, grad_p_f)));
             }
             else
             {
-                 v_f = boundary_condition_vel(f, scene, c, f_idx);
+                // Make sure to fill the D_f array to be use in the next step
+                f->D_f[f_idx] = M[IDX(c, c, m->ncells)];
+                v_f = boundary_condition_vel(f, scene, c, f_idx);
             }
 
             f->m_dot[f_idx] = scene->rho * vec3_dot(v_f, m->S_f[f_idx]);
         }
+    }
+}
+
+static void grad_p_prime_calculate(vec3 *grad_p_prime, simple_fields_t *f, const simple_scene_t *s, const mesh_t *m)
+{
+    for (size_t c = 0; c < m->ncells; c++)
+    {
+        size_t o_idx = m->owner[c], n_lface = m->nfaces_in_cell[c];
+        double p_prime_f, lprime_f[n_lface];
+        vec3 ls_f[n_lface];
+
+        for (size_t lf = 0; lf < n_lface; lf++)
+        {
+            size_t f_idx = m->faces_idx_in_cell[c][lf];
+            if (f_idx < m->n_neighbours)
+            {
+                size_t n_idx = m->neighbour[c];
+
+                vec3 d1 = vec3_sub(m->face_centers[f_idx], m->cell_centers[o_idx]);
+                vec3 d2 = vec3_sub(m->face_centers[f_idx], m->cell_centers[n_idx]);
+                double g = vec3_interpol_coef_calculate(d1, d2);
+
+                p_prime_f = linear_interpol(f->p_prime[o_idx], f->p_prime[n_idx], g);
+            }
+            else
+            {
+                p_prime_f = boundary_condition_p_prime(f, s, o_idx, f_idx);
+            }
+
+            lprime_f[lf] = p_prime_f;
+            ls_f[lf] = m->S_f[f_idx];
+        }
+
+        grad_p_prime[c] = green_gauss(lprime_f, ls_f, m->volumes[c], n_lface);
+    }
+}
+
+static void m_dor_corr_calculate(double *m_dot_corr, simple_fields_t *f, const simple_scene_t *s, const mesh_t *m)
+{
+    for (size_t f_idx = 0; f_idx < m->nfaces; f_idx++)
+    {
+        size_t o_idx = m->owner[f_idx];
+        if (f_idx < m->n_neighbours)
+        {
+            size_t n_idx = m->neighbour[f_idx];
+            m_dot_corr[f_idx] = -s->rho * f->D_f[f_idx] * vec3_mag(m->E_f[f_idx]) / m->d_cf[f_idx] *
+                                (f->p_prime[n_idx] - f->p_prime[o_idx]);
+        }
+        else
+        {
+            double p_prime_b = boundary_condition_p_prime(f, s, o_idx, f_idx);
+            m_dot_corr[f_idx] =
+                -s->rho * f->D_f[f_idx] * vec3_mag(m->E_f[f_idx]) / m->d_cf[f_idx] * (p_prime_b - f->p_prime[o_idx]);
+        }
+    }
+}
+
+// dumb solution but grad_p_prime is not included in fields to save memory or idk
+static void corrections_apply(simple_fields_t *f, double *m_dot_corr, vec3 *grad_p_prime, const mesh_t *m)
+{
+    for (size_t c = 0; c < m->ncells; c++)
+    {
+        f->u[c] = f->u[c] - f->D_c[c] * grad_p_prime[c].x;
+        f->v[c] = f->v[c] - f->D_c[c] * grad_p_prime[c].y;
+        f->w[c] = f->w[c] - f->D_c[c] * grad_p_prime[c].z;
+        f->p[c] = f->p[c] + f->alpha_p * f->p_prime[c];
+    }
+
+    for (size_t f_idx = 0; f_idx < m->nfaces; f_idx++)
+    {
+        f->m_dot[f_idx] = f->m_dot[f_idx] + m_dot_corr[f_idx];
     }
 }
 
@@ -471,25 +601,34 @@ static double simple_run_step(double *M, double **B, simple_fields_t *f, const s
     solver_status_t status;
 
     status = gauss_seidel(M, B[0], f->u, mesh->ncells);
-    if(status == DIVERGED || status == MAX_ITERATIONS)
+    if (status == DIVERGED || status == MAX_ITERATIONS)
         return INFINITY;
 
     status = gauss_seidel(M, B[1], f->v, mesh->ncells);
-    if(status == DIVERGED || status == MAX_ITERATIONS)
+    if (status == DIVERGED || status == MAX_ITERATIONS)
         return INFINITY;
 
     status = gauss_seidel(M, B[2], f->w, mesh->ncells);
-    if(status == DIVERGED || status == MAX_ITERATIONS)
+    if (status == DIVERGED || status == MAX_ITERATIONS)
         return INFINITY;
 
     rhie_chow_interpol(M, f, scene, mesh);
     build_pressure_corr_matrix(M, B[0], f, scene, mesh);
 
     status = gauss_seidel(M, B[0], f->p_prime, mesh->ncells);
-    if(status == DIVERGED || status == MAX_ITERATIONS)
+    if (status == DIVERGED || status == MAX_ITERATIONS)
         return INFINITY;
 
+    vec3 *grad_p_prime = fcalloc(mesh->ncells, sizeof(vec3));
+    grad_p_prime_calculate(grad_p_prime, f, scene, mesh);
 
+    double *m_dot_corr = fcalloc(mesh->nfaces, sizeof(double));
+    m_dor_corr_calculate(m_dot_corr, f, scene, mesh);
+
+    corrections_apply(f, m_dot_corr, grad_p_prime, mesh);
+
+    free(grad_p_prime);
+    free(m_dot_corr);
     return 0.0;
 }
 

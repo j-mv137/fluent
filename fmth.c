@@ -114,10 +114,10 @@ solver_status_t gauss_seidel(double *M, double *B, double *out, size_t n)
 
     for (size_t _iter = 0; _iter < max_iter; _iter++)
     {
-        for (int i = 0; i < n; i++)
+        for (size_t i = 0; i < n; i++)
         {
             double sum = 0.0;
-            for (int j = 0; j < n; j++)
+            for (size_t j = 0; j < n; j++)
             {
                 sum += M[IDX(i, j, n)] * out[j];
             }
