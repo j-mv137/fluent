@@ -3,9 +3,17 @@
 
 #include "falloc.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #define IDX(x, y, n) x *n + y
+
+typedef enum cartisian_direction_t
+{
+    X,
+    Y,
+    Z
+} cartisian_direction_t;
 
 typedef enum solver_status_t
 {
